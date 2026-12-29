@@ -63,6 +63,30 @@ jobs:
               # Backup source: price only, no 24h change
               btc, eth, btc_ch, eth_ch = spot("BTC"), spot("ETH"), None, None
 
+          def forex(pair, base, quote):
+              # Kraken hourly candles: latest price and change over about 24h
+              since = int(time.time()) - 90000
+              data = get(f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval=60&since={since}")
+              try:
+                  rows = next(v for k, v in data["result"].items() if k != "last")
+                  start, price = float(rows[0][1]), float(rows[-1][4])
+                  return price, (price / start - 1) * 100
+              except (KeyError, TypeError, IndexError, StopIteration, AttributeError):
+                  # Backup source: price only, no 24h change
+                  data = get(f"https://api.coinbase.com/v2/exchange-rates?currency={base}")
+                  try:
+                      return float(data["data"]["rates"][quote]), None
+                  except (KeyError, TypeError):
+                      return None, None
+
+          changes = [btc_ch, eth_ch]
+          fx_lines = []
+          for flag, base, quote, digits in [("🇪🇺", "EUR", "USD", 5), ("🇬🇧", "GBP", "USD", 5), ("🇯🇵", "USD", "JPY", 3)]:
+              price, pct = forex(base + quote, base, quote)
+              if price is not None:
+                  fx_lines.append(f"{flag} {base}/{quote}: {price:,.{digits}f}{change(pct)}")
+                  changes.append(pct)
+
           now = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
           lines = [
               "🌅 អរុណសួស្តី! តម្លៃទីផ្សារព្រឹកនេះ",
@@ -73,7 +97,9 @@ jobs:
               f"Ξ Ethereum: ${eth:,.2f}{change(eth_ch)}",
               "",
           ]
-          if btc_ch is not None or eth_ch is not None:
+          if fx_lines:
+              lines += ["💱 រូបិយប័ណ្ណ (Forex)", *fx_lines, ""]
+          if any(x is not None for x in changes):
               lines.append("ភាគរយ = បម្រែបម្រួល ២៤ ម៉ោង")
           lines.append("ℹ️ សម្រាប់ជាព័ត៌មានប៉ុណ្ណោះ មិនមែនជាការណែនាំវិនិយោគទេ។")
           message = "\n".join(lines)
