@@ -4,6 +4,8 @@ on:
   schedule:
     # GitHub uses UTC. 23:47 UTC = 6:47 AM in Phnom Penh (runs often start a few minutes late).
     - cron: "47 23 * * *"
+    # 12:17 UTC = 7:17 PM in Phnom Penh, Monday to Friday, to arrive around 7:30 PM.
+    - cron: "17 12 * * 1-5"
   workflow_dispatch:
     inputs:
       send:
@@ -87,18 +89,47 @@ jobs:
                   fx_lines.append(f"{flag} {base}/{quote}: {price:,.{digits}f}{change(pct)}")
                   changes.append(pct)
 
-          now = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
+          def wti():
+              # Yahoo Finance front-month WTI futures (CL=F)
+              data = get("https://query1.finance.yahoo.com/v8/finance/chart/CL=F?range=7d&interval=1h")
+              try:
+                  res = data["chart"]["result"][0]
+                  price = float(res["meta"]["regularMarketPrice"])
+                  rows = [(t, c) for t, c in zip(res["timestamp"], res["indicators"]["quote"][0]["close"]) if c]
+                  past = [c for t, c in rows if t <= rows[-1][0] - 86400]
+                  return price, (price / past[-1] - 1) * 100 if past else None
+              except (KeyError, TypeError, IndexError):
+                  # Backup source: price only, no 24h change
+                  data = get("https://api.oilpriceapi.com/v1/demo/prices")
+                  try:
+                      return float(next(x["price"] for x in data["data"]["prices"] if x["code"] == "WTI_USD")), None
+                  except (KeyError, TypeError, StopIteration):
+                      return None, None
+
+          oil, oil_ch = wti()
+          changes.append(oil_ch)
+          oil_lines = [f"🛢️ ប្រេង WTI: ${oil:,.2f} ក្នុងមួយបារ៉ែល{change(oil_ch)}"] if oil is not None else []
+
+          local = datetime.now(timezone(timedelta(hours=7)))
+          now = local.strftime("%d/%m/%Y %H:%M")
+          if local.hour < 12:
+              greeting = "🌅 អរុណសួស្តី! តម្លៃទីផ្សារព្រឹកនេះ"
+          else:
+              greeting = "🌆 សាយណ្ហសួស្តី! តម្លៃទីផ្សារយប់នេះ"
           lines = [
-              "🌅 អរុណសួស្តី! តម្លៃទីផ្សារព្រឹកនេះ",
+              greeting,
               f"📅 {now} (ម៉ោងភ្នំពេញ)",
               "",
               f"🥇 មាស (XAU/USD): ${gold:,.2f} ក្នុងមួយអោន",
+              *oil_lines,
               f"₿ Bitcoin: ${btc:,.0f}{change(btc_ch)}",
               f"Ξ Ethereum: ${eth:,.2f}{change(eth_ch)}",
               "",
           ]
           if fx_lines:
               lines += ["💱 រូបិយប័ណ្ណ (Forex)", *fx_lines, ""]
+          if local.weekday() >= 5:
+              lines.append("⏸️ ទីផ្សារមាស ប្រេង និង Forex បិទនៅចុងសប្តាហ៍")
           if any(x is not None for x in changes):
               lines.append("ភាគរយ = បម្រែបម្រួល ២៤ ម៉ោង")
           lines.append("ℹ️ សម្រាប់ជាព័ត៌មានប៉ុណ្ណោះ មិនមែនជាការណែនាំវិនិយោគទេ។")
