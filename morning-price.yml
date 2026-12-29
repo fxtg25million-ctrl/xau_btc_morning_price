@@ -1,0 +1,97 @@
+name: Morning Gold & Crypto to Telegram
+
+on:
+  schedule:
+    # GitHub uses UTC. 23:47 UTC = 6:47 AM in Phnom Penh (runs often start a few minutes late).
+    - cron: "47 23 * * *"
+  workflow_dispatch:
+    inputs:
+      send:
+        description: "Send to Telegram (leave off to preview only)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  send-prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get prices and send message
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: "-1003577459342"
+          SEND: ${{ github.event_name == 'schedule' || inputs.send }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time
+          import urllib.error, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          def get(url, tries=3):
+              for i in range(tries):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "morning-price-bot/1.0"})
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          return json.load(r)
+                  except Exception as e:
+                      print(f"Attempt {i + 1} failed for {url}: {e}")
+                      if i < tries - 1:
+                          time.sleep(10)
+              return None
+
+          def spot(symbol):
+              data = get(f"https://api.gold-api.com/price/{symbol}")
+              if not data or not data.get("price"):
+                  sys.exit(f"No price for {symbol}; nothing was sent.")
+              return float(data["price"])
+
+          def change(x):
+              if x is None:
+                  return ""
+              return f" {'🟢 +' if x >= 0 else '🔴 '}{x:.2f}%"
+
+          gold = spot("XAU")
+          crypto = get("https://api.coingecko.com/api/v3/simple/price"
+                       "?ids=bitcoin,ethereum&vs_currencies=usd&include_24hr_change=true")
+          try:
+              btc, eth = float(crypto["bitcoin"]["usd"]), float(crypto["ethereum"]["usd"])
+              btc_ch = crypto["bitcoin"].get("usd_24h_change")
+              eth_ch = crypto["ethereum"].get("usd_24h_change")
+          except (KeyError, TypeError):
+              # Backup source: price only, no 24h change
+              btc, eth, btc_ch, eth_ch = spot("BTC"), spot("ETH"), None, None
+
+          now = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
+          lines = [
+              "🌅 អរុណសួស្តី! តម្លៃទីផ្សារព្រឹកនេះ",
+              f"📅 {now} (ម៉ោងភ្នំពេញ)",
+              "",
+              f"🥇 មាស (XAU/USD): ${gold:,.2f} ក្នុងមួយអោន",
+              f"₿ Bitcoin: ${btc:,.0f}{change(btc_ch)}",
+              f"Ξ Ethereum: ${eth:,.2f}{change(eth_ch)}",
+              "",
+          ]
+          if btc_ch is not None or eth_ch is not None:
+              lines.append("ភាគរយ = បម្រែបម្រួល ២៤ ម៉ោង")
+          lines.append("ℹ️ សម្រាប់ជាព័ត៌មានប៉ុណ្ណោះ មិនមែនជាការណែនាំវិនិយោគទេ។")
+          message = "\n".join(lines)
+          print(message)
+
+          if os.environ.get("SEND") != "true":
+              print("\nPreview only: nothing was sent.")
+              sys.exit(0)
+
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          if not token:
+              sys.exit("Secret TELEGRAM_BOT_TOKEN is missing.")
+          body = json.dumps({"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": message}).encode()
+          req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                                       data=body, headers={"Content-Type": "application/json"})
+          try:
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  print("\nSent. Message ID:", json.load(r)["result"]["message_id"])
+          except urllib.error.HTTPError as e:
+              sys.exit(f"Telegram error {e.code}: {e.read().decode()}")
+          PY
