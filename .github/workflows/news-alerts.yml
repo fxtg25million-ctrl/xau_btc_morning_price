@@ -1,0 +1,310 @@
+name: High Impact News to Telegram
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preview = log only, send-today = post today's list"
+        type: choice
+        options: [preview, send-today]
+        default: preview
+
+permissions: {}
+
+jobs:
+  news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: News alerts
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: "-1003577459342"
+          MODE: ${{ github.event_name == 'schedule' && 'live' || inputs.mode }}
+          SCHEDULE: ${{ github.event.schedule }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cat > news.py <<'PY'
+          import csv, io, json, os, re, sys, threading, time, urllib.request
+          from datetime import datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
+
+          UTC, PP = timezone.utc, timezone(timedelta(hours=7))
+          MODE, SCHEDULE = os.environ.get("MODE", "preview"), os.environ.get("SCHEDULE", "")
+          FLAGS = {"USD": "🇺🇸", "EUR": "🇪🇺", "GBP": "🇬🇧", "JPY": "🇯🇵"}
+          MORNING = "23 23 * * *"  # starts early, then waits for 8:00 in Phnom Penh (01:00 UTC)
+          # Forex Factory title: (calculation, BLS series, FRED series)
+          DATA = {
+              "Non-Farm Employment Change": ("diffK", "CES0000000001", "PAYEMS"),
+              "Unemployment Rate": ("rate", "LNS14000000", "UNRATE"),
+              "Average Hourly Earnings m/m": ("mom", "CES0500000003", "CES0500000003"),
+              "CPI m/m": ("mom", "CUSR0000SA0", "CPIAUCSL"),
+              "CPI y/y": ("yoy", "CUUR0000SA0", "CPIAUCNS"),
+              "Core CPI m/m": ("mom", "CUSR0000SA0L1E", "CPILFESL"),
+              "Core CPI y/y": ("yoy", "CUUR0000SA0L1E", "CPILFENS"),
+              "PPI m/m": ("mom", "WPSFD4", "PPIFIS"),
+              "Core PPI m/m": ("mom", "WPSFD49104", "PPIFES"),
+              "JOLTS Job Openings": ("M", "JTS000000000000000JOL", "JTSJOL"),
+              "Unemployment Claims": ("K", None, "ICSA"),
+              "Retail Sales m/m": ("mom", None, "RSAFS"),
+              "Core Retail Sales m/m": ("mom", None, "RSFSXMV"),
+              "Core PCE Price Index m/m": ("mom", None, "PCEPILFE"),
+              "Advance GDP q/q": ("rate", None, "A191RL1Q225SBEA"),
+              "Federal Funds Rate": ("fed", None, None),
+          }
+
+          def now():
+              return datetime.now(UTC)
+
+          def wait_until(t):
+              while (left := (t - now()).total_seconds()) > 0:
+                  time.sleep(min(left, 60))
+
+          def fetch(url, body=None, tries=3, pause=10, parse=None):
+              for i in range(tries):
+                  try:
+                      head = {"User-Agent": "news-alert-bot/1.0"}
+                      if body is not None:
+                          head["Content-Type"] = "application/json"
+                      data = None if body is None else json.dumps(body).encode()
+                      with urllib.request.urlopen(urllib.request.Request(url, data, head), timeout=20) as r:
+                          text = r.read().decode("utf-8", "replace")
+                      return parse(text) if parse else text
+                  except Exception as e:
+                      print(f"Attempt {i + 1} failed: {url.split('?')[0].split('/bot')[0]}: {e}")
+                      if i < tries - 1:
+                          time.sleep(pause)
+              return None
+
+          def send(text):
+              print("-----\n" + text + "\n-----")
+              if MODE == "preview":
+                  return
+              url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN'].strip()}/sendMessage"
+              r = fetch(url, {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}, tries=1, parse=json.loads)
+              if not r:
+                  raise RuntimeError("Telegram did not accept the message")
+              print("Sent. Message ID:", r["result"]["message_id"])
+
+          def calendar():
+              rows = fetch("https://nfs.faireconomy.media/ff_calendar_thisweek.json", tries=6, pause=45, parse=json.loads)
+              if rows is None:
+                  sys.exit("Calendar unavailable; nothing was sent.")
+              out = [{"title": x["title"], "cur": x["country"], "time": datetime.fromisoformat(x["date"]),
+                      "forecast": x.get("forecast") or "", "previous": x.get("previous") or ""}
+                     for x in rows if x["impact"] == "High" and x["country"] in FLAGS]
+              return sorted(out, key=lambda x: x["time"])
+
+          def has_data(e):
+              return e["cur"] == "USD" and e["title"] in DATA
+
+          def numbers(e):
+              parts = [f"{name}: {e[k]}" for name, k in (("ព្យាករណ៍", "forecast"), ("មុន", "previous")) if e[k]]
+              return "\n      " + " | ".join(parts) if parts else ""
+
+          def morning_text(events, start):
+              day = [e for e in events if start <= e["time"] < start + timedelta(days=1)]
+              local = start.astimezone(PP)
+              if not day:
+                  if local.weekday() >= 5:
+                      return None
+                  return f"📅 ព័ត៌មាន High Impact {local:%d/%m/%Y}\n\n✅ ថ្ងៃនេះគ្មានព័ត៌មានធំ (USD, EUR, GBP, JPY) ទេ។"
+              lines = [f"📅 ព័ត៌មាន High Impact {local:%d/%m/%Y}", "🕗 ម៉ោងភ្នំពេញ", ""]
+              for e in day:
+                  t = e["time"].astimezone(PP)
+                  late = " (យប់នេះ រំលងអធ្រាត្រ)" if t.date() > local.date() else ""
+                  mark = " 📊" if has_data(e) else ""
+                  lines.append(f"🔴 {t:%H:%M}{late} {FLAGS[e['cur']]} {e['title']}{mark}{numbers(e)}")
+              lines.append("")
+              if any(has_data(e) for e in day):
+                  lines.append("📊 = នឹងផ្ញើលទ្ធផលក្រោយចេញ")
+              lines.append("⚠️ តម្លៃអាចប្រែប្រួលខ្លាំងនៅម៉ោងទាំងនេះ")
+              return "\n".join(lines)
+
+          def reminder_text(group, minutes):
+              head = f"⏰ {minutes} នាទីទៀត ({group[0]['time'].astimezone(PP):%H:%M} ម៉ោងភ្នំពេញ)"
+              body = [f"🔴 {FLAGS[e['cur']]} {e['title']}{numbers(e)}" for e in group]
+              return "\n".join([head, "", *body, "", "⚠️ តម្លៃអាចប្រែប្រួលខ្លាំង"])
+
+          def calc(kind, obs):
+              last = max(obs)
+              y, m = int(last[:4]), int(last[5:7])
+              prior = f"{y - 1}-{m:02d}-01" if kind == "yoy" else f"{y - (m == 1)}-{(m - 2) % 12 + 1:02d}-01"
+              v, p = obs[last], obs.get(prior)
+              if kind in ("diffK", "mom", "yoy") and not p:
+                  return None
+              text = {"diffK": lambda: f"{v - p:.0f}K", "rate": lambda: f"{v:.1f}%", "K": lambda: f"{v / 1000:.0f}K",
+                      "M": lambda: f"{v / 1000:.2f}M"}.get(kind, lambda: f"{(v / p - 1) * 100:.1f}%")()
+              return last, text
+
+          def from_bls(titles):
+              ids = {DATA[t][1]: t for t in titles if DATA[t][1]}
+              if not ids:
+                  return {}
+              y = now().year
+              r = fetch("https://api.bls.gov/publicAPI/v1/timeseries/data/",
+                        {"seriesid": list(ids), "startyear": str(y - 2), "endyear": str(y)}, tries=1, parse=json.loads)
+              out = {}
+              if r and r.get("status") != "REQUEST_SUCCEEDED":
+                  print("BLS:", r.get("message"))
+              for s in ((r or {}).get("Results") or {}).get("series", []):
+                  obs = {f"{x['year']}-{x['period'][1:]}-01": float(x["value"]) for x in s["data"]
+                         if re.fullmatch(r"M(0\d|1[0-2])", x["period"]) and re.fullmatch(r"[\d.]+", x["value"])}
+                  t = ids.get(s["seriesID"])
+                  if obs and t and (got := calc(DATA[t][0], obs)):
+                      out[t] = got
+              return out
+
+          def from_fred(title):
+              kind, _, sid = DATA[title]
+              since = (now() - timedelta(days=800)).strftime("%Y-%m-%d")
+              rows = fetch(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd={since}", tries=1,
+                           parse=lambda s: list(csv.reader(io.StringIO(s)))[1:])
+              obs = {r[0]: float(r[1]) for r in rows or [] if len(r) == 2 and re.fullmatch(r"-?[\d.]*\d", r[1])}
+              return calc(kind, obs) if obs else None
+
+          def from_fed():
+              feed = fetch("https://www.federalreserve.gov/feeds/press_monetary.xml", tries=1) or ""
+              for item in re.findall(r"<item>.*?</item>", feed, re.S):
+                  if "issues FOMC statement" not in item:
+                      continue
+                  link = re.search(r"https://www\.federalreserve\.gov/newsevents/pressreleases/\w+\.htm", item)
+                  when = re.search(r"<pubDate>(?:<!\[CDATA\[)?\s*([^<\]]+)", item)
+                  page = fetch(link[0], tries=1) if link and when else None
+                  text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>|&nbsp;", " ", page or "")).replace("\u2011", "-").replace("\u2013", "-")
+                  m = re.search(r"target range for the federal funds rate.{0,80}?(?:to|at) ([\d/-]+) to ([\d/-]+) percent", text)
+                  if not m:
+                      return None
+                  whole, _, frac = m[2].partition("-")
+                  a, _, b = frac.partition("/")
+                  value = float(whole) + (int(a) / int(b) if b else 0)
+                  return parsedate_to_datetime(when[1].strip()).strftime("%Y-%m-%d"), f"{value:.2f}%"
+              return None
+
+          def latest(titles, use_bls=True):
+              out = from_bls(titles) if use_bls else {}
+              for t in titles:
+                  got = from_fed() if DATA[t][0] == "fed" else from_fred(t)
+                  if got and (t not in out or got[0] > out[t][0]):
+                      out[t] = got
+              return out
+
+          def prices():
+              gold = fetch("https://api.gold-api.com/price/XAU", tries=2, pause=3, parse=json.loads)
+              eur = fetch("https://api.kraken.com/0/public/Ticker?pair=EURUSD", tries=2, pause=3, parse=json.loads)
+              try:
+                  eur = float(next(iter(eur["result"].values()))["c"][0])
+              except (KeyError, TypeError, StopIteration):
+                  eur = None
+              return {"gold": (gold or {}).get("price"), "eur": eur}
+
+          def num(s):
+              m = re.search(r"-?\d+(\.\d+)?", s.replace(",", ""))
+              return float(m[0]) if m else None
+
+          def result_text(group, got, before, after):
+              lines = [f"⚡ លទ្ធផលព័ត៌មាន ({group[0]['time'].astimezone(PP):%H:%M} ម៉ោងភ្នំពេញ)", ""]
+              for e in group:
+                  if e["title"] not in got:
+                      continue
+                  actual, note = got[e["title"]], ""
+                  a, f = num(actual), num(e["forecast"])
+                  if f is not None:
+                      note = " ⬆️ ខ្ពស់ជាងព្យាករណ៍" if a > f else " ⬇️ ទាបជាងព្យាករណ៍" if a < f else " ➡️ ស្មើព្យាករណ៍"
+                  lines.append(f"{FLAGS[e['cur']]} {e['title']}\n      លទ្ធផល: {actual}{note}{numbers(e)}")
+              moves = []
+              for key, name, fmt in (("gold", "🥇 មាស: $", ",.2f"), ("eur", "🇪🇺 EUR/USD: ", ".5f")):
+                  a, b = after.get(key), before.get(key)
+                  if a and b and a != b:
+                      moves.append(f"{name}{a:{fmt}} ({(a / b - 1) * 100:+.2f}%)")
+              if moves:
+                  lines += ["", "ចលនាតម្លៃក្រោយព័ត៌មាន:", *moves]
+              return "\n".join(lines + ["", "ℹ️ សម្រាប់ជាព័ត៌មានប៉ុណ្ណោះ មិនមែនជាការណែនាំវិនិយោគទេ។"])
+
+          def follow(group, errors):
+              try:
+                  t = group[0]["time"].astimezone(UTC)
+                  wait_until(t - timedelta(minutes=15))
+                  left = round((t - now()).total_seconds() / 60)
+                  if left >= 2:
+                      send(reminder_text(group, left))
+                  wanted = [e["title"] for e in group if has_data(e)]
+                  if not wanted or now() >= t:
+                      return
+                  base = latest(wanted)
+                  print("Before release:", base)
+                  wanted = [x for x in wanted if x in base]
+                  wait_until(t - timedelta(seconds=45))
+                  before = prices()
+                  bls_times = [15, 45, 90, 150, 240, 420, 720, 1200]
+                  wait_until(t + timedelta(seconds=15))
+                  while wanted and (age := (now() - t).total_seconds()) < 1500:
+                      due = [x for x in bls_times if x <= age]
+                      bls_times = [x for x in bls_times if x > age]
+                      found = {k: v[1] for k, v in latest(wanted, bool(due)).items() if v[0] > base[k][0]}
+                      if found:
+                          send(result_text(group, found, before, prices()))
+                          wanted = [x for x in wanted if x not in found]
+                      if wanted:
+                          time.sleep(30)
+                  if wanted:
+                      print("No official figure in time for:", wanted)
+              except Exception as e:
+                  print("Error:", repr(e))
+                  errors.append(e)
+
+          def live():
+              if SCHEDULE == MORNING:
+                  start = (now() + timedelta(hours=2)).replace(hour=1, minute=0, second=0, microsecond=0)
+                  wait_until(start)
+                  text = morning_text(calendar(), start)
+                  return send(text) if text else print("Weekend without events; nothing was sent.")
+              # Each run covers one fixed 3-hour window, so no event is handled twice
+              hour = (int(SCHEDULE.split()[1]) + 2) % 24
+              today = now().replace(hour=hour, minute=0, second=0, microsecond=0)
+              start = min((today + timedelta(days=d) for d in (-1, 0, 1)),
+                          key=lambda s: abs((s - now()).total_seconds()))
+              groups = {}
+              for e in calendar():
+                  if start <= e["time"] < start + timedelta(hours=3):
+                      groups.setdefault(e["time"], []).append(e)
+              print(f"Window from {start:%Y-%m-%d %H:%M} UTC: {len(groups)} release time(s)")
+              errors = []
+              threads = [threading.Thread(target=follow, args=(g, errors)) for g in groups.values()]
+              [x.start() for x in threads]
+              [x.join() for x in threads]
+              if errors:
+                  sys.exit(1)
+
+          def sample(title, forecast, previous, t):
+              return {"title": title, "cur": "USD", "time": t, "forecast": forecast, "previous": previous}
+
+          def preview():
+              events = calendar()
+              print("High impact this week:", [(e["cur"], e["title"], f"{e['time'].astimezone(PP):%a %H:%M}") for e in events])
+              start = now().astimezone(PP).replace(hour=8, minute=0, second=0, microsecond=0)
+              print("TODAY:")
+              send(morning_text(events, start) or "(weekend: nothing would be sent)")
+              t = start + timedelta(hours=12, minutes=30)
+              fake = [sample("Non-Farm Employment Change", "50K", "100K", t), sample("Unemployment Rate", "4.5%", "4.5%", t),
+                      sample("Average Hourly Earnings m/m", "0.3%", "0.2%", t),
+                      sample("FOMC Meeting Minutes", "", "", start + timedelta(hours=18))]
+              print("SAMPLES with made-up forecasts:")
+              send(morning_text(fake, start))
+              send(reminder_text(fake[:3], 15))
+              bls, fed = from_bls(list(DATA)), from_fed()
+              for name in DATA:
+                  print(f"{name}: BLS {bls.get(name)} | {'Fed ' + str(fed) if DATA[name][0] == 'fed' else 'FRED ' + str(from_fred(name))}")
+              p = prices()
+              send(result_text(fake[:3], {k: v[1] for k, v in bls.items()}, {k: v and v * 1.002 for k, v in p.items()}, p))
+
+          if MODE == "live":
+              live()
+          elif MODE == "send-today":
+              begin = now().astimezone(PP).replace(hour=8, minute=0, second=0, microsecond=0)
+              message = morning_text(calendar(), begin)
+              send(message) if message else print("Weekend without events; nothing was sent.")
+          else:
+              preview()
+          PY
+          python3 news.py
