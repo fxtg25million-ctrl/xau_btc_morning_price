@@ -56,6 +56,10 @@ jobs:
           def now():
               return datetime.now(UTC)
 
+          def hm(t):  # 12-hour clock without am/pm, Phnom Penh time
+              t = t.astimezone(PP)
+              return f"{t.hour % 12 or 12}:{t:%M}"
+
           def wait_until(t):
               while (left := (t - now()).total_seconds()) > 0:
                   time.sleep(min(left, 60))
@@ -114,7 +118,7 @@ jobs:
                   t = e["time"].astimezone(PP)
                   late = " (យប់នេះ រំលងអធ្រាត្រ)" if t.date() > local.date() else ""
                   mark = " 📊" if has_data(e) else ""
-                  lines.append(f"🔴 {t:%H:%M}{late} {FLAGS[e['cur']]} {e['title']}{mark}{numbers(e)}")
+                  lines.append(f"🔴 {hm(t)}{late} {FLAGS[e['cur']]} {e['title']}{mark}{numbers(e)}")
               lines.append("")
               if any(has_data(e) for e in day):
                   lines.append("📊 = នឹងផ្ញើលទ្ធផលក្រោយចេញ")
@@ -122,7 +126,7 @@ jobs:
               return "\n".join(lines)
 
           def reminder_text(group, minutes):
-              head = f"⏰ {minutes} នាទីទៀត ({group[0]['time'].astimezone(PP):%H:%M} ម៉ោងភ្នំពេញ)"
+              head = f"⏰ {minutes} នាទីទៀត ({hm(group[0]['time'])} ម៉ោងភ្នំពេញ)"
               body = [f"🔴 {FLAGS[e['cur']]} {e['title']}{numbers(e)}" for e in group]
               return "\n".join([head, "", *body, "", "⚠️ តម្លៃអាចប្រែប្រួលខ្លាំង"])
 
@@ -203,7 +207,7 @@ jobs:
               return float(m[0]) if m else None
 
           def result_text(group, got, before, after):
-              lines = [f"⚡ លទ្ធផលព័ត៌មាន ({group[0]['time'].astimezone(PP):%H:%M} ម៉ោងភ្នំពេញ)", ""]
+              lines = [f"⚡ លទ្ធផលព័ត៌មាន ({hm(group[0]['time'])} ម៉ោងភ្នំពេញ)", ""]
               for e in group:
                   if e["title"] not in got:
                       continue
